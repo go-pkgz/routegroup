@@ -5,6 +5,7 @@ package routegroup
 import (
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -304,10 +305,7 @@ func (b *Bundle) wrapMiddleware(handler http.Handler) http.Handler {
 	}
 
 	// child bundle: apply only middlewares added after mounting (exclude inherited root middlewares)
-	start := b.rootCount
-	if start > len(b.middlewares) {
-		start = len(b.middlewares) // safety: ensure start doesn't exceed bounds
-	}
+	start := min(b.rootCount, len(b.middlewares)) // safety: ensure start doesn't exceed bounds
 
 	for i := len(b.middlewares) - 1; i >= start; i-- {
 		handler = b.middlewares[i](handler)
@@ -330,8 +328,8 @@ func (b *Bundle) clone() *Bundle {
 
 // Wrap directly wraps the handler with the provided middleware(s).
 func Wrap(handler http.Handler, mw1 func(http.Handler) http.Handler, mws ...func(http.Handler) http.Handler) http.Handler {
-	for i := len(mws) - 1; i >= 0; i-- {
-		handler = mws[i](handler)
+	for _, mw := range slices.Backward(mws) {
+		handler = mw(handler)
 	}
 	return mw1(handler) // apply the first middleware
 }
@@ -343,8 +341,8 @@ func (b *Bundle) wrapGlobal(handler http.Handler) http.Handler {
 	if b.root != nil {
 		root = b.root
 	}
-	for i := len(root.middlewares) - 1; i >= 0; i-- {
-		handler = root.middlewares[i](handler)
+	for _, v := range slices.Backward(root.middlewares) {
+		handler = v(handler)
 	}
 	return handler
 }
