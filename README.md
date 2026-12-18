@@ -162,7 +162,7 @@ Native mux responses: `routegroup` applies root-level middlewares to all request
 - Root bundle middlewares (added via `router.Use(...)`) are applied globally to all requests at serve time.
 - Root bundle middlewares see the matched route pattern in `r.Pattern`, but they run before `http.ServeMux` fills in path values, so `r.PathValue(...)` is empty there until they call `next.ServeHTTP`. Group middlewares see both.
 - When `Route` is called on the root bundle, routes registered directly on the bundle passed to its function lock the root bundle, so a later `router.Use(...)` panics. Routes registered on a bundle from `router.Group()` or `router.Mount(...)`, or on one derived inside the function with `With`, `Group` or `Mount`, do not lock it.
-- Group/bundle middlewares (added via `group.Use(...)`) apply to the routes registered on that bundle and its descendants, provided they are added before those routes.
+- Group/bundle middlewares (added via `group.Use(...)`) apply to the routes registered on that bundle, provided they are added before those routes. A descendant created with `Group`, `Mount` or `With` copies its parent's middlewares when it is created, so add them to the parent before deriving the descendants that should inherit them.
 - `With(...)` returns a new bundle; you can add middlewares there first, then register routes. This is the preferred way to add scoped middlewares without affecting previously defined routes.
 
 **Important**: Route registration (HandleFunc, Handle, HandleFiles, etc.) should be done during initialization and not performed concurrently. The library is designed for typical usage where routes are registered at startup time in a single goroutine.
