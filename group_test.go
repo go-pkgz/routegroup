@@ -670,3 +670,26 @@ func TestHTTPServerWrap(t *testing.T) {
 		t.Errorf("Expected body 'test handler', got '%s'", string(body))
 	}
 }
+
+func TestWrapMiddlewareOrder(t *testing.T) {
+	var order []string
+	mw := func(name string) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				order = append(order, name+":before")
+				next.ServeHTTP(w, r)
+				order = append(order, name+":after")
+			})
+		}
+	}
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { order = append(order, "handler") })
+
+	wrapped := routegroup.Wrap(handler, mw("m1"), mw("m2"), mw("m3"), mw("m4"))
+	wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+
+	expected := []string{"m1:before", "m2:before", "m3:before", "m4:before", "handler",
+		"m4:after", "m3:after", "m2:after", "m1:after"}
+	if !reflect.DeepEqual(order, expected) {
+		t.Errorf("order = %v, want %v", order, expected)
+	}
+}
