@@ -480,13 +480,17 @@ func TestCustomNotFoundAfterPathRewrite(t *testing.T) {
 // regression: a matched path rewritten to an unregistered one by a root middleware must reach the custom handler
 func TestCustomNotFoundAfterRewriteToUnmatchedPath(t *testing.T) {
 	bundle := routegroup.New(http.NewServeMux())
+	afterPattern := "unset"
 	bundle.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.URL.Path = "/moved" + r.URL.Path
 			next.ServeHTTP(w, r)
+			afterPattern = r.Pattern
 		})
 	})
-	bundle.NotFoundHandler(func(w http.ResponseWriter, _ *http.Request) {
+	notFoundPattern := "unset"
+	bundle.NotFoundHandler(func(w http.ResponseWriter, r *http.Request) {
+		notFoundPattern = r.Pattern
 		http.Error(w, "custom not found", http.StatusNotFound)
 	})
 
@@ -499,6 +503,12 @@ func TestCustomNotFoundAfterRewriteToUnmatchedPath(t *testing.T) {
 	rec := httptest.NewRecorder()
 	bundle.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/original", http.NoBody))
 
+	if notFoundPattern != "" {
+		t.Errorf("custom handler saw pattern %q, want empty", notFoundPattern)
+	}
+	if afterPattern != "" {
+		t.Errorf("middleware saw pattern %q after next, want empty", afterPattern)
+	}
 	if called != 0 {
 		t.Errorf("handler called %d times, want 0", called)
 	}
