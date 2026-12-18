@@ -63,7 +63,8 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// create a handler that will let the mux do its routing (including setting path parameters)
 	// but intercept 404s to use custom handler if provided
 	muxHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if pattern == "" && root.notFound != nil {
+		// decide from the request as root middlewares left it, since they may rewrite its path
+		if root.notFound != nil {
 			handler, currentPattern := b.mux.Handler(r)
 			if currentPattern != "" {
 				b.mux.ServeHTTP(w, r)
