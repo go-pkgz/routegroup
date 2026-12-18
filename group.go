@@ -51,6 +51,7 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// get the handler and pattern for this request
 	_, pattern := b.mux.Handler(r)
+	inPattern := r.Pattern
 
 	// if a pattern was found, create a shallow copy of the request with the pattern set
 	// this allows global middlewares to see the pattern before mux.ServeHTTP is called
@@ -63,7 +64,8 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// create a handler that will let the mux do its routing (including setting path parameters)
 	// but intercept 404s to use custom handler if provided
 	muxHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if pattern == "" && root.notFound != nil {
+		// decide from the request as root middlewares left it, since they may rewrite its path
+		if root.notFound != nil {
 			handler, currentPattern := b.mux.Handler(r)
 			if currentPattern != "" {
 				b.mux.ServeHTTP(w, r)
@@ -81,7 +83,10 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			// it's a true 404, use custom handler
+			// it's a true 404, use custom handler; a seeded pattern names a route rewritten away from
+			if pattern != "" {
+				r.Pattern = inPattern
+			}
 			root.notFound.ServeHTTP(w, r)
 			return
 		}
