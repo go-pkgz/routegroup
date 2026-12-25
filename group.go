@@ -61,6 +61,8 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		root = b.root
 	}
 
+	orig := r
+
 	// if a pattern was found, create a shallow copy of the request with the pattern set
 	// this allows global middlewares to see the pattern before mux.ServeHTTP is called
 	if _, pattern := b.mux.Handler(r); pattern != "" {
@@ -72,6 +74,9 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// has no route, so it gets a copy
 		r = r.WithContext(context.WithValue(r.Context(), inPatternKey{root}, r.Pattern))
 	}
+
+	// a handler parses the form on the copy, but http.Server removes the temp files of uploads through its own request
+	defer func() { orig.Form, orig.PostForm, orig.MultipartForm = r.Form, r.PostForm, r.MultipartForm }()
 
 	root.chain().ServeHTTP(w, r)
 }
