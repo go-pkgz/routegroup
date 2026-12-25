@@ -67,9 +67,10 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r2 := r.WithContext(context.WithValue(r.Context(), inPatternKey{root}, r.Pattern))
 		r2.Pattern = pattern
 		r = r2
-	} else if r.Context().Value(inPatternKey{root}) != nil {
-		// the value is from an earlier pass of the request through this router, and serveMux must not use it
-		r = r.WithContext(context.WithValue(r.Context(), inPatternKey{root}, nil))
+	} else if r.Pattern != "" || r.Context().Value(inPatternKey{root}) != nil {
+		// matched before, by an outer mux or by this router. mux.ServeHTTP clears the match if the request
+		// has no route, so it gets a copy
+		r = r.WithContext(context.WithValue(r.Context(), inPatternKey{root}, r.Pattern))
 	}
 
 	root.chain().ServeHTTP(w, r)
@@ -101,10 +102,9 @@ func (b *Bundle) serveMux(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// it's a true 404, use custom handler; a pattern set by ServeHTTP names a route rewritten away from
-	if inPattern, ok := r.Context().Value(inPatternKey{b}).(string); ok {
-		r.Pattern = inPattern
-	}
+	// it's a true 404, use custom handler; a pattern set by ServeHTTP names a route rewritten away from.
+	// if a middleware replaced the context, the incoming pattern is unknown and stays empty
+	r.Pattern, _ = r.Context().Value(inPatternKey{b}).(string)
 	b.notFound.ServeHTTP(w, r)
 }
 
