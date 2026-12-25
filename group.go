@@ -127,6 +127,7 @@ func (b *Bundle) Mount(basePath string) *Bundle {
 // Note: Root-level middlewares (added to the root bundle) have access to the matched
 // route pattern via r.Pattern, but execute before path parameters are parsed, so
 // r.PathValue() returns empty strings in them until they call next.ServeHTTP.
+// If a root-level middleware changes the path, r.Pattern keeps its original value until the mux routes the request.
 // Middlewares on mounted groups execute after routing and have full access to path values.
 func (b *Bundle) Use(middleware func(http.Handler) http.Handler, more ...func(http.Handler) http.Handler) {
 	// disallow adding middlewares after any routes have been registered on this bundle.
@@ -219,7 +220,7 @@ func (b *Bundle) Route(configureFn func(*Bundle)) {
 }
 
 // HandleRoot adds a handler for the group's root path without trailing slash.
-// This avoids the 301 redirect that would occur with a "/" pattern.
+// This avoids the redirect that would occur with a "/" pattern.
 // On a bundle without a base path, or mounted at "/", it handles the exact root "/" only, not every path.
 // On any other base path that ends with a slash, such as "/api/", it handles every path under it.
 // Method parameter can be empty to register for all HTTP methods.

@@ -347,7 +347,7 @@ func TestMiddlewareAbortChain(t *testing.T) {
 }
 
 func TestWithMethodMiddlewareCounting(t *testing.T) {
-	// test that With() properly tracks middleware count to avoid double execution
+	// test that each middleware added with With() runs once per request
 	// this is critical to prevent issues like #24
 
 	t.Run("With() creates new bundle with correct middleware count", func(t *testing.T) {

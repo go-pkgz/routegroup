@@ -1013,7 +1013,7 @@ func ExampleMount() {
 func ExampleBundle_Route() {
 	group := routegroup.New(http.NewServeMux())
 
-	// configure the group using Set
+	// configure the group using Route
 	group.Route(func(g *routegroup.Bundle) {
 		// apply middleware to the group
 		g.Use(func(next http.Handler) http.Handler {
@@ -1062,8 +1062,6 @@ func ExampleBundle_HandleRoot() {
 		fmt.Fprintf(w, "List of users")
 	})
 }
-
-// TestPathParametersWithMount tests path parameter extraction with mounted groups (issue #22)
 
 // regression: the server never saw the form parsed by a handler, so the temp files of an upload stayed on disk
 func TestUploadTempFilesRemoved(t *testing.T) {
