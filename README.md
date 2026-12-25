@@ -366,21 +366,12 @@ func (s *Service) Routes() http.Handler {
 		})
 	})
 
-	router.HandleFunc("GET /static/", s.fileServerHandlerFunc()) // serve static files
+	staticFS, err := fs.Sub(assets, "assets/static")
+	if err != nil {
+		panic(err) // should never happen we load from embedded FS
+	}
+	router.HandleFiles("GET /static/", http.FS(staticFS))
 	return router
-}
-
-// fileServerHandlerFunc returns http.HandlerFunc that serves static files from the "assets/static" directory.
-// prefix is set by the rootURL option.
-func (s *Service) fileServerHandlerFunc() http.HandlerFunc {
-    staticFS, err := fs.Sub(assets, "assets/static") // error is always nil
-    if err != nil {
-        panic(err) // should never happen we load from embedded FS
-    }
-    return func(w http.ResponseWriter, r *http.Request) {
-        webFS := http.StripPrefix(s.rootURL+"/static/", http.FileServer(http.FS(staticFS)))
-        webFS.ServeHTTP(w, r)
-    }
 }
 ```
 
