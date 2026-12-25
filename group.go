@@ -115,9 +115,10 @@ func (b *Bundle) Group() *Bundle {
 }
 
 // Mount creates a new group with a specified base path on top of the existing bundle.
+// A slash at the end of the base path and one at the start of a route count as one.
 func (b *Bundle) Mount(basePath string) *Bundle {
 	g := b.clone() // copy the middlewares to avoid modifying the original
-	g.basePath += basePath
+	g.basePath = g.join(basePath)
 	return g
 }
 
@@ -164,7 +165,7 @@ func (b *Bundle) HandleFiles(pattern string, root http.FileSystem) {
 	if !strings.HasSuffix(path, "/") {
 		path += "/"
 	}
-	prefix := strings.TrimSuffix(b.basePath+path, "/")
+	prefix := strings.TrimSuffix(b.join(path), "/")
 	b.register(method, path, http.StripPrefix(prefix, http.FileServer(root)))
 }
 
@@ -172,7 +173,7 @@ func (b *Bundle) HandleFiles(pattern string, root http.FileSystem) {
 // The handler is wrapped with the Group's middlewares.
 func (b *Bundle) HandleFunc(pattern string, handler http.HandlerFunc) {
 	method, path := splitPattern(pattern)
-	if path == "/" || b.basePath+path == "/" {
+	if path == "/" || b.join(path) == "/" {
 		path = "/{$}" // handle the root request without becoming a catch-all
 	}
 	b.registerFunc(method, path, handler)
@@ -220,6 +221,7 @@ func (b *Bundle) Route(configureFn func(*Bundle)) {
 // HandleRoot adds a handler for the group's root path without trailing slash.
 // This avoids the 301 redirect that would occur with a "/" pattern.
 // On a bundle without a base path, or mounted at "/", it handles the exact root "/" only, not every path.
+// On any other base path that ends with a slash, such as "/api/", it handles every path under it.
 // Method parameter can be empty to register for all HTTP methods.
 func (b *Bundle) HandleRoot(method string, handler http.Handler) {
 	b.register(method, b.rootPath(), handler)
@@ -233,14 +235,10 @@ func (b *Bundle) HandleRootFunc(method string, handler http.HandlerFunc) {
 // rootPath is the path of the group's root for route: nothing beside the base path, or, when the group's root
 // is "/", the exact root, which is no catch-all
 func (b *Bundle) rootPath() string {
-	switch b.basePath {
-	case "":
+	if b.basePath == "" || b.basePath == "/" {
 		return "/{$}"
-	case "/":
-		return "{$}"
-	default:
-		return ""
 	}
+	return ""
 }
 
 // matches non-space characters, spaces, then anything, i.e. "GET /path/to/resource"
@@ -268,11 +266,20 @@ func (b *Bundle) registerFunc(method, path string, handler http.HandlerFunc) {
 // From the first one on, no middleware can be added to the bundle.
 func (b *Bundle) route(method, path string) string {
 	b.routesLocked = true
-	pattern := b.basePath + path
+	pattern := b.join(path)
 	if method != "" {
 		pattern = method + " " + pattern
 	}
 	return pattern
+}
+
+// join puts the path under the base path. The slash at the end of the base path and the one at the start of the path
+// make one: with two, the mux takes the empty segment between them for a wildcard, so "//x" matches "/any/x" and not "/x".
+func (b *Bundle) join(path string) string {
+	if strings.HasSuffix(b.basePath, "/") {
+		path = strings.TrimPrefix(path, "/")
+	}
+	return b.basePath + path
 }
 
 // wrapMiddleware applies the bundle's middlewares to a handler. The ones of the root bundle

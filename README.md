@@ -258,11 +258,13 @@ An empty method, as in `HandleRoot("", handler)`, registers the handler for ever
 
 On a bundle without a base path, such as the one returned by `routegroup.New`, and on a group mounted at `/`, `HandleRoot` and `HandleRootFunc` handle the exact root `/` only, so requests to unknown paths still get a 404 response or the custom `NotFoundHandler`.
 
-`HandleRoot("", landing)` together with `Handle("GET /", spa)` in the same router panics at registration, because the first takes more methods and the second more paths. To keep the routing of earlier versions, where `HandleRoot` was a catch-all in these two cases, use `Handle("/", landing)` instead: on the same bundle when it has no base path, and on the parent bundle for a group mounted at `/`, with the middlewares of the group, as in `router.With(mw).Handle("/", landing)`.
+`HandleRoot("", landing)` together with `Handle("GET /", spa)` in the same router panics at registration, because the first takes more methods and the second more paths. To keep the routing of earlier versions, where `HandleRoot` was a catch-all in these two cases, use `Handle("/", landing)` on the same bundle instead.
 
 While it's also possible to handle such paths using a trailing slash pattern (`"/"`) with the regular `Handle` or `HandleFunc` methods, that approach results in a redirect from non-trailing slash URLs (e.g., `/api`) to the trailing slash version (e.g., `/api/`). The `HandleRoot` method avoids this redirect, providing a more direct response and avoiding an extra round-trip, which is especially important for non-GET requests or when clients don't automatically follow redirects.
 
 `Handle` and `HandleFunc` treat the `"/"` pattern differently. `HandleFunc("/", h)` and `HandleFunc("GET /", h)` match the group's root only (`/`, or `/api/` on a group mounted at `/api`), and other paths still get a 404 response. `Handle("/", h)` and `Handle("GET /", h)` keep the `http.ServeMux` meaning of a trailing slash and match every path under the group that no other route matches, which makes them a catch-all.
+
+A base path may end with a slash. Routes with and without a leading slash work on such a group: after `apiGroup := router.Mount("/api/")`, both `apiGroup.HandleFunc("GET /users", h)` and `apiGroup.HandleFunc("GET users", h)` register `GET /api/users`. `HandleRoot` and an empty pattern register `/api/` itself there, which matches every path under it, the same as `Handle("/", h)`. To handle the exact `/api`, mount the group at `/api`.
 
 ### Using derived groups
 

@@ -738,7 +738,7 @@ func TestSiblingGroupsKeepOwnMiddlewares(t *testing.T) {
 	}
 }
 
-// the group's own path is "/" here, and an empty pattern must not become a catch-all
+// the group's own path is "/" here, and an empty pattern matches it without becoming a catch-all
 func TestEmptyPatternOnSlashMount(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	for name, register := range map[string]func(*routegroup.Bundle){
@@ -748,11 +748,11 @@ func TestEmptyPatternOnSlashMount(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			router := routegroup.New(http.NewServeMux())
 			register(router.Mount("/"))
-			for _, path := range []string{"/", "/any/other"} {
+			for path, want := range map[string]int{"/": http.StatusTeapot, "/any": http.StatusNotFound, "/any/other": http.StatusNotFound} {
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, http.NoBody))
-				if rec.Code != http.StatusNotFound {
-					t.Errorf("%s: got %d, want %d", path, rec.Code, http.StatusNotFound)
+				if rec.Code != want {
+					t.Errorf("%s: got %d, want %d", path, rec.Code, want)
 				}
 			}
 		})
