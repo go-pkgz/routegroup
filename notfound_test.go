@@ -1,6 +1,7 @@
 package routegroup_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -589,5 +590,87 @@ func TestNotFoundOnSecondPass(t *testing.T) {
 				t.Errorf("custom handler saw patterns %q, want %q", seen, want)
 			}
 		})
+	}
+}
+
+// regression: with the request context replaced, the custom handler saw the route the path was rewritten away from
+func TestCustomNotFoundAfterRewriteWithReplacedContext(t *testing.T) {
+	router := routegroup.New(http.NewServeMux())
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r = r.Clone(context.Background())
+			r.URL.Path = "/missing"
+			next.ServeHTTP(w, r)
+		})
+	})
+	seen := "unset"
+	router.NotFoundHandler(func(_ http.ResponseWriter, r *http.Request) { seen = r.Pattern })
+	router.HandleFunc("GET /original", func(http.ResponseWriter, *http.Request) {})
+
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/original", http.NoBody))
+	if seen != "" {
+		t.Errorf("custom handler saw pattern %q, want empty", seen)
+	}
+}
+
+// regression: a miss in a nested router cleared the pattern and the path values an outer middleware reads after next
+func TestNestedRouterKeepsOuterMatch(t *testing.T) {
+	inner := routegroup.New(http.NewServeMux())
+	inner.HandleFunc("GET /app/{name}/known", func(http.ResponseWriter, *http.Request) {})
+
+	var pattern, name string
+	outer := routegroup.New(http.NewServeMux())
+	outer.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r)
+			pattern, name = r.Pattern, r.PathValue("name")
+		})
+	})
+	outer.Handle("/app/{name}/", inner)
+
+	tests := []struct {
+		name, method, path string
+		status             int
+	}{
+		{"matched", http.MethodGet, "/app/blog/known", http.StatusOK},
+		{"not found", http.MethodGet, "/app/blog/missing", http.StatusNotFound},
+		{"method not allowed", http.MethodPost, "/app/blog/known", http.StatusMethodNotAllowed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			outer.ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, http.NoBody))
+			if rec.Code != tt.status {
+				t.Errorf("status = %d, want %d", rec.Code, tt.status)
+			}
+			if pattern != "/app/{name}/" || name != "blog" {
+				t.Errorf("outer middleware saw pattern %q and name %q, want %q and %q", pattern, name, "/app/{name}/", "blog")
+			}
+		})
+	}
+}
+
+// regression: a request rewritten into a route lost its match when its handler passed it to the router again
+func TestNotFoundOnSecondPassAfterRewrite(t *testing.T) {
+	router := routegroup.New(http.NewServeMux())
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Path = strings.TrimSuffix(r.URL.Path, "/")
+			next.ServeHTTP(w, r)
+		})
+	})
+	called := false
+	router.HandleFunc("GET /page/{id}", func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		r.URL.Path = "/missing"
+		router.ServeHTTP(w, r)
+		if r.Pattern != "GET /page/{id}" || r.PathValue("id") != "42" {
+			t.Errorf("the passed request is changed: pattern %q, id %q", r.Pattern, r.PathValue("id"))
+		}
+	})
+
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/page/42/", http.NoBody))
+	if !called {
+		t.Error("handler was not called")
 	}
 }

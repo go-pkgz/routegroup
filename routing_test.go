@@ -1,10 +1,13 @@
 package routegroup_test
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -1036,6 +1039,91 @@ func ExampleBundle_HandleRoot() {
 }
 
 // TestPathParametersWithMount tests path parameter extraction with mounted groups (issue #22)
+
+// regression: the server never saw the form parsed by a handler, so the temp files of an upload stayed on disk
+func TestUploadTempFilesRemoved(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("handler panics %v", panics), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("TMPDIR", tmpDir)
+
+			router := routegroup.New(http.NewServeMux())
+			router.HandleFunc("POST /upload", func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseMultipartForm(1); err != nil { //nolint:gosec // G120: the test sends a 1KB body
+					t.Errorf("parse form: %v", err)
+				}
+				files, err := os.ReadDir(tmpDir)
+				if err != nil || len(files) != 1 {
+					t.Errorf("in handler: %d temp files, err %v, want one file", len(files), err)
+				}
+				if panics {
+					panic("oops")
+				}
+			})
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() {
+					if (recover() != nil) != panics {
+						t.Errorf("handler panicked: %v, want %v", !panics, panics)
+					}
+				}()
+				router.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+
+			var body bytes.Buffer
+			form := multipart.NewWriter(&body)
+			part, err := form.CreateFormFile("file", "data.bin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = part.Write(make([]byte, 1024)); err != nil {
+				t.Fatal(err)
+			}
+			if err = form.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			resp, err := http.Post(ts.URL+"/upload", form.FormDataContentType(), &body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			ts.Close() // waits for the server to finish the request
+			files, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 0 {
+				t.Errorf("%d temp files left after the request, want none", len(files))
+			}
+		})
+	}
+}
+
+func TestParsedFormVisibleToCaller(t *testing.T) {
+	inner := routegroup.New(http.NewServeMux())
+	parse := func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.PostFormValue("name"))) }
+	inner.HandleFunc("POST /app/known", parse)
+	inner.NotFoundHandler(parse)
+	outer := http.NewServeMux()
+	outer.Handle("/app/", inner)
+
+	for _, path := range []string{"/app/known", "/app/missing"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("name=blog"))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			outer.ServeHTTP(rec, req)
+			if rec.Body.String() != "blog" {
+				t.Errorf("handler read %q, want %q", rec.Body.String(), "blog")
+			}
+			if got := req.PostFormValue("name"); got != "blog" {
+				t.Errorf("caller read %q after the request, want %q", got, "blog")
+			}
+		})
+	}
+}
 
 // assertExactRoot checks that a root handler registered with an empty base path
 // answers the root only and leaves every other path to the not-found handler.
