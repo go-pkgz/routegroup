@@ -1,9 +1,11 @@
 package routegroup_test
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -534,5 +536,58 @@ func TestCustomNotFoundPreservesOuterPathValues(t *testing.T) {
 
 	if rec.Body.String() != "missing/page" {
 		t.Errorf("path value = %q, want %q", rec.Body.String(), "missing/page")
+	}
+}
+
+func TestCustomNotFoundKeepsOuterPattern(t *testing.T) {
+	inner := routegroup.New(http.NewServeMux())
+	inner.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/app/rewritten" {
+				r.URL.Path = "/app/nowhere"
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	inner.NotFoundHandler(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.Pattern)) })
+	inner.HandleFunc("GET /app/rewritten", func(http.ResponseWriter, *http.Request) {})
+
+	outer := routegroup.New(http.NewServeMux())
+	outer.Handle("/app/", inner)
+
+	for _, path := range []string{"/app/missing", "/app/rewritten"} {
+		rec := httptest.NewRecorder()
+		outer.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, http.NoBody))
+		if rec.Body.String() != "/app/" {
+			t.Errorf("%s: custom handler saw pattern %q, want %q", path, rec.Body.String(), "/app/")
+		}
+	}
+}
+
+// a handler passes its request to the same router again, to a path without a route
+func TestNotFoundOnSecondPass(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		t.Run(fmt.Sprintf("custom handler %v", custom), func(t *testing.T) {
+			var seen []string
+			router := routegroup.New(http.NewServeMux())
+			if custom {
+				router.NotFoundHandler(func(_ http.ResponseWriter, r *http.Request) { seen = append(seen, r.Pattern) })
+			}
+			router.HandleFunc("GET /page/{id}", func(w http.ResponseWriter, r *http.Request) {
+				r.URL.Path = "/missing"
+				router.ServeHTTP(w, r)
+				if r.Pattern != "GET /page/{id}" || r.PathValue("id") != "42" {
+					t.Errorf("the passed request is changed: pattern %q, id %q", r.Pattern, r.PathValue("id"))
+				}
+			})
+			router.Handle("/v1/", http.StripPrefix("/v1", router))
+
+			for _, path := range []string{"/page/42", "/v1/missing"} {
+				router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, http.NoBody))
+			}
+			if want := []string{"GET /page/{id}", "/v1/"}; custom && !slices.Equal(seen, want) {
+				t.Errorf("custom handler saw patterns %q, want %q", seen, want)
+			}
+		})
 	}
 }
