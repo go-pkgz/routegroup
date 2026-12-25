@@ -126,7 +126,7 @@ func (b *Bundle) Mount(basePath string) *Bundle {
 // Middlewares are executed in the order they are added.
 // Note: Root-level middlewares (added to the root bundle) have access to the matched
 // route pattern via r.Pattern, but execute before path parameters are parsed, so
-// r.PathValue() returns empty strings in them until they call next.ServeHTTP.
+// r.PathValue() does not return this router's values in them until they call next.ServeHTTP.
 // If a root-level middleware changes the path, r.Pattern keeps its original value until the mux routes the request.
 // Middlewares on mounted groups execute after routing and have full access to path values.
 func (b *Bundle) Use(middleware func(http.Handler) http.Handler, more ...func(http.Handler) http.Handler) {
