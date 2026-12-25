@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"testing/fstest"
 
 	"github.com/go-pkgz/routegroup"
 )
@@ -579,4 +580,65 @@ func TestSubgroupRootPathMatching(t *testing.T) {
 			t.Errorf("expected middleware header to be 'applied', got %q", middlewareHeader)
 		}
 	})
+}
+
+func TestMountWithTrailingSlash(t *testing.T) {
+	pattern := func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(r.Pattern)) }
+	files := http.FS(fstest.MapFS{"a.txt": {Data: []byte("file a")}})
+	tests := []struct {
+		name     string
+		base     string
+		register func(*routegroup.Bundle)
+		want     map[string]string // response body by path, empty for 404
+	}{
+		{"HandleFunc", "/", func(b *routegroup.Bundle) { b.HandleFunc("/x", pattern) }, map[string]string{"/x": "/x", "/any/x": ""}},
+		{"HandleFunc with a method", "/", func(b *routegroup.Bundle) { b.HandleFunc("GET /x", pattern) }, map[string]string{"/x": "GET /x"}},
+		{"HandleFunc without a slash", "/", func(b *routegroup.Bundle) { b.HandleFunc("GET x", pattern) },
+			map[string]string{"/x": "GET /x"}},
+		{"HandleFunc for the root", "/", func(b *routegroup.Bundle) { b.HandleFunc("GET /", pattern) },
+			map[string]string{"/": "GET /{$}", "/x": ""}},
+		{"Handle", "/", func(b *routegroup.Bundle) { b.Handle("/x/", http.HandlerFunc(pattern)) },
+			map[string]string{"/x/y": "/x/", "/any/x/": ""}},
+		{"Handle as a catch-all", "/", func(b *routegroup.Bundle) { b.Handle("/", http.HandlerFunc(pattern)) },
+			map[string]string{"/": "/", "/x": "/", "/x/y": "/"}},
+		{"HandleFiles", "/", func(b *routegroup.Bundle) { b.HandleFiles("/", files) }, map[string]string{"/a.txt": "file a"}},
+		{"HandleFiles in a directory", "/", func(b *routegroup.Bundle) { b.HandleFiles("/static", files) },
+			map[string]string{"/static/a.txt": "file a", "/a.txt": ""}},
+		{"Mount", "/", func(b *routegroup.Bundle) { b.Mount("/api/").Mount("/v1").HandleFunc("/x", pattern) },
+			map[string]string{"/api/v1/x": "/api/v1/x"}},
+
+		{"HandleFunc", "/api/", func(b *routegroup.Bundle) { b.HandleFunc("/x", pattern) },
+			map[string]string{"/api/x": "/api/x", "/api/any/x": ""}},
+		{"HandleFunc without a slash", "/api/", func(b *routegroup.Bundle) { b.HandleFunc("x", pattern) },
+			map[string]string{"/api/x": "/api/x"}},
+		{"HandleFunc for the root", "/api/", func(b *routegroup.Bundle) { b.HandleFunc("/", pattern) },
+			map[string]string{"/api/": "/api/{$}", "/api/x": ""}},
+		{"Handle as a catch-all", "/api/", func(b *routegroup.Bundle) { b.Handle("GET /", http.HandlerFunc(pattern)) },
+			map[string]string{"/api/": "GET /api/", "/api/x": "GET /api/", "/x": ""}},
+		{"HandleFiles", "/api/", func(b *routegroup.Bundle) { b.HandleFiles("/", files) }, map[string]string{"/api/a.txt": "file a"}},
+	}
+	for _, tt := range tests {
+		for name, router := range map[string]*routegroup.Bundle{
+			"group": routegroup.New(http.NewServeMux()).Mount(tt.base),
+			"root":  routegroup.Mount(http.NewServeMux(), tt.base),
+		} {
+			t.Run(tt.name+" on "+tt.base+" "+name, func(t *testing.T) {
+				tt.register(router)
+				for path, want := range tt.want {
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, http.NoBody))
+					wantCode := http.StatusOK
+					if want == "" {
+						wantCode = http.StatusNotFound
+					}
+					if rec.Code != wantCode {
+						t.Errorf("%s: got status %d, want %d", path, rec.Code, wantCode)
+					}
+					if want != "" && rec.Body.String() != want {
+						t.Errorf("%s: got %q, want %q", path, rec.Body.String(), want)
+					}
+				}
+			})
+		}
+	}
 }
