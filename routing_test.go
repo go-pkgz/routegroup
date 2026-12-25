@@ -905,6 +905,31 @@ func TestHandleRoot(t *testing.T) {
 		assertExactRoot(t, group)
 	})
 
+	t.Run("root handlers on a slash mount match only the root", func(t *testing.T) {
+		root := func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("root")) }
+		anyRoot := func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("any method root")) }
+		tests := map[string]func(*routegroup.Bundle){
+			"HandleRoot": func(b *routegroup.Bundle) {
+				b.HandleRoot("GET", http.HandlerFunc(root))
+				b.HandleRoot("", http.HandlerFunc(anyRoot))
+			},
+			"HandleRootFunc": func(b *routegroup.Bundle) {
+				b.HandleRootFunc("GET", root)
+				b.HandleRootFunc("", anyRoot)
+			},
+		}
+		for name, register := range tests {
+			t.Run(name, func(t *testing.T) {
+				group := routegroup.New(http.NewServeMux())
+				group.NotFoundHandler(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "custom not found", http.StatusNotFound)
+				})
+				register(group.Mount("/"))
+				assertExactRoot(t, group)
+			})
+		}
+	})
+
 	t.Run("handle with trailing slash", func(t *testing.T) {
 		group := routegroup.New(http.NewServeMux())
 		apiGroup := group.Mount("/api")
@@ -1125,8 +1150,6 @@ func TestParsedFormVisibleToCaller(t *testing.T) {
 	}
 }
 
-// assertExactRoot checks that a root handler registered with an empty base path
-// answers the root only and leaves every other path to the not-found handler.
 func assertExactRoot(t *testing.T, h http.Handler) {
 	t.Helper()
 	tests := []struct {

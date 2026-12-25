@@ -219,7 +219,7 @@ func (b *Bundle) Route(configureFn func(*Bundle)) {
 
 // HandleRoot adds a handler for the group's root path without trailing slash.
 // This avoids the 301 redirect that would occur with a "/" pattern.
-// On a bundle without a base path it handles the exact root "/" only, not every path.
+// On a bundle without a base path, or mounted at "/", it handles the exact root "/" only, not every path.
 // Method parameter can be empty to register for all HTTP methods.
 func (b *Bundle) HandleRoot(method string, handler http.Handler) {
 	b.register(method, b.rootPath(), handler)
@@ -230,13 +230,17 @@ func (b *Bundle) HandleRootFunc(method string, handler http.HandlerFunc) {
 	b.registerFunc(method, b.rootPath(), handler)
 }
 
-// rootPath is the path of the group's root for route: nothing beside the base path, or, without a base path,
-// the exact root, which is no catch-all
+// rootPath is the path of the group's root for route: nothing beside the base path, or, when the group's root
+// is "/", the exact root, which is no catch-all
 func (b *Bundle) rootPath() string {
-	if b.basePath == "" {
+	switch b.basePath {
+	case "":
 		return "/{$}"
+	case "/":
+		return "{$}"
+	default:
+		return ""
 	}
-	return ""
 }
 
 // matches non-space characters, spaces, then anything, i.e. "GET /path/to/resource"
