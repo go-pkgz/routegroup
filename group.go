@@ -3,10 +3,12 @@
 package routegroup
 
 import (
+	"context"
 	"net/http"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Bundle represents a group of routes with associated middleware.
@@ -17,6 +19,10 @@ type Bundle struct {
 
 	// optional custom 404 handler
 	notFound http.HandlerFunc
+
+	// chain returns the mux wrapped with the root middlewares, used on the root bundle only.
+	// It is built on the first request, once for all of them, and again if Use adds a middleware later.
+	chain func() http.Handler
 
 	// root points to the root bundle for global middleware application.
 	// for the root bundle, root == nil.
@@ -33,13 +39,19 @@ type Bundle struct {
 
 // New creates a new Group.
 func New(mux *http.ServeMux) *Bundle {
-	return &Bundle{mux: mux}
+	return Mount(mux, "")
 }
 
 // Mount creates a new group with a specified base path.
 func Mount(mux *http.ServeMux, basePath string) *Bundle {
-	return &Bundle{mux: mux, basePath: basePath}
+	b := &Bundle{mux: mux, basePath: basePath}
+	b.chain = sync.OnceValue(b.wrapGlobal)
+	return b
 }
+
+// inPatternKey is the context key of the pattern a request had before ServeHTTP set the matched one:
+// empty, or the pattern of an outer mux. It holds the root bundle, since bundles may be nested.
+type inPatternKey struct{ root *Bundle }
 
 // ServeHTTP implements the http.Handler interface
 func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,53 +61,51 @@ func (b *Bundle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		root = b.root
 	}
 
-	// get the handler and pattern for this request
-	_, pattern := b.mux.Handler(r)
-	inPattern := r.Pattern
-
 	// if a pattern was found, create a shallow copy of the request with the pattern set
 	// this allows global middlewares to see the pattern before mux.ServeHTTP is called
-	if pattern != "" {
-		r2 := *r
+	if _, pattern := b.mux.Handler(r); pattern != "" {
+		r2 := r.WithContext(context.WithValue(r.Context(), inPatternKey{root}, r.Pattern))
 		r2.Pattern = pattern
-		r = &r2
+		r = r2
+	} else if r.Context().Value(inPatternKey{root}) != nil {
+		// the value is from an earlier pass of the request through this router, and serveMux must not use it
+		r = r.WithContext(context.WithValue(r.Context(), inPatternKey{root}, nil))
 	}
 
-	// create a handler that will let the mux do its routing (including setting path parameters)
-	// but intercept 404s to use custom handler if provided
-	muxHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// decide from the request as root middlewares left it, since they may rewrite its path
-		if root.notFound != nil {
-			handler, currentPattern := b.mux.Handler(r)
-			if currentPattern != "" {
-				b.mux.ServeHTTP(w, r)
-				return
-			}
+	root.chain().ServeHTTP(w, r)
+}
 
-			// no route matched, need to check if it's a true 404
-			// probe the synthetic handler to see what status it would return
-			probe := &statusRecorder{status: http.StatusOK}
-			handler.ServeHTTP(probe, r)
-
-			// let the mux handle redirects and method mismatches
-			if probe.status != http.StatusNotFound {
-				b.mux.ServeHTTP(w, r)
-				return
-			}
-
-			// it's a true 404, use custom handler; a seeded pattern names a route rewritten away from
-			if pattern != "" {
-				r.Pattern = inPattern
-			}
-			root.notFound.ServeHTTP(w, r)
-			return
-		}
-		// let the mux handle the request normally (this sets path parameters)
+// serveMux lets the mux do its routing (including setting path parameters),
+// but intercepts 404s to use the custom handler if provided. Called on the root bundle, after its middlewares.
+func (b *Bundle) serveMux(w http.ResponseWriter, r *http.Request) {
+	if b.notFound == nil {
 		b.mux.ServeHTTP(w, r)
-	})
+		return
+	}
 
-	// apply root (global) middlewares around the mux handler and serve the request.
-	root.wrapGlobal(muxHandler).ServeHTTP(w, r)
+	// decide from the request as root middlewares left it, since they may rewrite its path
+	handler, pattern := b.mux.Handler(r)
+	if pattern != "" {
+		b.mux.ServeHTTP(w, r)
+		return
+	}
+
+	// no route matched, need to check if it's a true 404
+	// probe the synthetic handler to see what status it would return
+	probe := &statusRecorder{status: http.StatusOK}
+	handler.ServeHTTP(probe, r)
+
+	// let the mux handle redirects and method mismatches
+	if probe.status != http.StatusNotFound {
+		b.mux.ServeHTTP(w, r)
+		return
+	}
+
+	// it's a true 404, use custom handler; a pattern set by ServeHTTP names a route rewritten away from
+	if inPattern, ok := r.Context().Value(inPatternKey{b}).(string); ok {
+		r.Pattern = inPattern
+	}
+	b.notFound.ServeHTTP(w, r)
 }
 
 // Group creates a new group with the same middleware stack as the original on top of the existing bundle.
@@ -123,6 +133,7 @@ func (b *Bundle) Use(middleware func(http.Handler) http.Handler, more ...func(ht
 	}
 	b.middlewares = append(b.middlewares, middleware)
 	b.middlewares = append(b.middlewares, more...)
+	b.chain = sync.OnceValue(b.wrapGlobal)
 }
 
 // With adds new middleware(s) to the Group and returns a new Group with the updated middleware stack.
@@ -339,14 +350,10 @@ func Wrap(handler http.Handler, mw1 func(http.Handler) http.Handler, mws ...func
 	return mw1(handler) // apply the first middleware
 }
 
-// wrapGlobal applies only the root bundle's middlewares to the provided handler.
-func (b *Bundle) wrapGlobal(handler http.Handler) http.Handler {
-	// resolve root bundle
-	root := b
-	if b.root != nil {
-		root = b.root
-	}
-	for _, v := range slices.Backward(root.middlewares) {
+// wrapGlobal applies the root bundle's middlewares to the mux.
+func (b *Bundle) wrapGlobal() http.Handler {
+	var handler http.Handler = http.HandlerFunc(b.serveMux)
+	for _, v := range slices.Backward(b.middlewares) {
 		handler = v(handler)
 	}
 	return handler

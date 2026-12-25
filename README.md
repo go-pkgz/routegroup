@@ -159,7 +159,7 @@ Native mux responses: `routegroup` applies root-level middlewares to all request
 ### Middleware Ordering
 
 - Call `Use(...)` before registering routes on the same bundle. Calling `Use` after any handler has been registered on that bundle will panic with a descriptive error.
-- Root bundle middlewares (added via `router.Use(...)`) are applied globally to all requests at serve time.
+- Root bundle middlewares (added via `router.Use(...)`) are applied globally to all requests at serve time. Each middleware function is called once, on the first request, so what it creates, such as a limiter, is shared by all requests.
 - Root bundle middlewares see the matched route pattern in `r.Pattern`, but they run before `http.ServeMux` fills in path values, so `r.PathValue(...)` is empty there until they call `next.ServeHTTP`. Group middlewares see both.
 - When `Route` is called on the root bundle, routes registered directly on the bundle passed to its function lock the root bundle, so a later `router.Use(...)` panics. Routes registered on a bundle from `router.Group()` or `router.Mount(...)`, or on one derived inside the function with `With`, `Group` or `Mount`, do not lock it.
 - Group/bundle middlewares (added via `group.Use(...)`) apply to the routes registered on that bundle, provided they are added before those routes. A descendant created with `Group`, `Mount` or `With` copies its parent's middlewares when it is created, so add them to the parent before deriving the descendants that should inherit them.

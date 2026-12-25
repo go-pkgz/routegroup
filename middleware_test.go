@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-pkgz/routegroup"
@@ -1182,6 +1183,62 @@ func TestRequestPatternAndMiddlewareCallCount(t *testing.T) {
 
 		if seenPattern != "GET /static" {
 			t.Errorf("pattern = %q, want %q", seenPattern, "GET /static")
+		}
+	})
+}
+
+// TestMiddlewareStateSharedByRequests verifies that a middleware is built once, on the root bundle as on a group,
+// so what it creates when it wraps the next handler is shared by all requests.
+func TestMiddlewareStateSharedByRequests(t *testing.T) {
+	// allows a single request, counted in a variable made when the middleware wraps the next handler
+	allowOne := func(next http.Handler) http.Handler {
+		var count atomic.Int32
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if count.Add(1) > 1 {
+				http.Error(w, "too many", http.StatusTooManyRequests)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	get := func(h http.Handler) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/test", http.NoBody))
+		return rec.Code
+	}
+	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
+
+	root := routegroup.New(http.NewServeMux())
+	root.Use(allowOne)
+	root.HandleFunc("GET /test", ok)
+
+	withGroup := routegroup.New(http.NewServeMux())
+	group := withGroup.Group()
+	group.Use(allowOne)
+	group.HandleFunc("GET /test", ok)
+
+	for name, h := range map[string]http.Handler{"root": root, "group": withGroup} {
+		t.Run(name, func(t *testing.T) {
+			if code := get(h); code != http.StatusOK {
+				t.Errorf("first request: status = %d, want %d", code, http.StatusOK)
+			}
+			if code := get(h); code != http.StatusTooManyRequests {
+				t.Errorf("second request: status = %d, want %d", code, http.StatusTooManyRequests)
+			}
+		})
+	}
+
+	t.Run("root middleware added after a request", func(t *testing.T) {
+		router := routegroup.New(http.NewServeMux())
+		router.Group().HandleFunc("GET /test", ok)
+		if code := get(router); code != http.StatusOK {
+			t.Errorf("before Use: status = %d, want %d", code, http.StatusOK)
+		}
+		router.Use(func(http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+		})
+		if code := get(router); code != http.StatusTeapot {
+			t.Errorf("after Use: status = %d, want %d", code, http.StatusTeapot)
 		}
 	})
 }
