@@ -9,7 +9,7 @@
 - Lightweight, contained in a single file
 - Easy middleware integration for individual routes or groups of routes.
 - Seamless integration with Go's standard `http.ServeMux`.
-- Fully compatible with the `http.Handler` interface and can be used as a drop-in replacement for `http.ServeMux`.
+- Fully compatible with the `http.Handler` interface. Unlike with `http.ServeMux`, `HandleFunc("/", h)` matches only the root path of the group. `Handle("/", h)` matches every path under it.
 - No external dependencies.
 
 ## Requirements
