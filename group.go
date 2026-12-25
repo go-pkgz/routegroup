@@ -15,7 +15,7 @@ import (
 type Bundle struct {
 	mux         *http.ServeMux                    // the underlying mux to register the routes to
 	basePath    string                            // base path for the group
-	middlewares []func(http.Handler) http.Handler // middlewares stack
+	middlewares []func(http.Handler) http.Handler // middlewares stack, without the root's in other bundles
 
 	// optional custom 404 handler
 	notFound http.HandlerFunc
@@ -28,13 +28,9 @@ type Bundle struct {
 	// for the root bundle, root == nil.
 	root *Bundle
 
-	// routesLocked indicates that routes have been registered on the root bundle
-	// and no further root-level middlewares may be added.
+	// routesLocked indicates that routes have been registered on this bundle
+	// and no further middlewares may be added to it.
 	routesLocked bool
-
-	// rootCount captures how many root middlewares were present when this bundle
-	// was created. Used to avoid double-applying root middlewares for per-route wrapping.
-	rootCount int
 }
 
 // New creates a new Group.
@@ -146,70 +142,40 @@ func (b *Bundle) Use(middleware func(http.Handler) http.Handler, more ...func(ht
 // it returns a new Group instance with the added middleware(s).
 // This allows for creating chain of middleware without affecting the original Group.
 func (b *Bundle) With(middleware func(http.Handler) http.Handler, more ...func(http.Handler) http.Handler) *Bundle {
-	newMiddlewares := make([]func(http.Handler) http.Handler, len(b.middlewares), len(b.middlewares)+len(more)+1)
-	copy(newMiddlewares, b.middlewares)
-	newMiddlewares = append(newMiddlewares, middleware)
-	newMiddlewares = append(newMiddlewares, more...)
-	// preserve root pointer and rootCount
-	nb := &Bundle{mux: b.mux, basePath: b.basePath, middlewares: newMiddlewares, root: b.root, rootCount: b.rootCount}
-	if nb.root == nil {
-		// b is the root, so all b's middlewares are root middlewares
-		nb.root = b
-		nb.rootCount = len(b.middlewares)
-	}
-	return nb
+	g := b.clone()
+	g.middlewares = append(g.middlewares, middleware)
+	g.middlewares = append(g.middlewares, more...)
+	return g
 }
 
 // Handle adds a new route to the Group's mux, applying all middlewares to the handler.
 func (b *Bundle) Handle(pattern string, handler http.Handler) {
-	b.lockRoot() // lock root on first route registration
-
-	// for file server paths (ending with /), preserve the pattern as-is
-	if strings.HasSuffix(pattern, "/") {
-		fullPath := b.basePath + pattern
-		if matches := reGo122.FindStringSubmatch(pattern); len(matches) > 2 {
-			fullPath = matches[1] + " " + b.basePath + matches[2]
-		}
-		b.mux.Handle(fullPath, b.wrapMiddleware(handler))
+	method, path := splitPattern(pattern)
+	if strings.HasSuffix(path, "/") { // a subtree, such as a file server's
+		b.register(method, path, handler)
 		return
 	}
-	b.register(pattern, handler.ServeHTTP)
+	b.HandleFunc(pattern, handler.ServeHTTP)
 }
 
 // HandleFiles is a helper to serve static files from a directory
 func (b *Bundle) HandleFiles(pattern string, root http.FileSystem) {
-	b.lockRoot() // lock root on first route registration
-
-	// the method part must stay out of the path that gets the mount prefix and is stripped
-	var method string
-	if matches := reGo122.FindStringSubmatch(pattern); len(matches) > 2 {
-		method = matches[1] + " "
-		pattern = matches[2]
+	method, path := splitPattern(pattern)
+	if !strings.HasSuffix(path, "/") {
+		path += "/"
 	}
-
-	// normalize pattern to always have trailing slash
-	if !strings.HasSuffix(pattern, "/") {
-		pattern += "/"
-	}
-
-	// build the full path for registration
-	fullPath := b.basePath + pattern
-
-	if pattern == "/" && b.basePath == "" {
-		// root case - serve directly without stripping
-		b.mux.Handle(method+"/", b.wrapMiddleware(http.FileServer(root)))
-		return
-	}
-
-	// for both mounted groups and prefixed paths, strip the fullPath
-	handler := http.StripPrefix(strings.TrimSuffix(fullPath, "/"), http.FileServer(root))
-	b.mux.Handle(method+fullPath, b.wrapMiddleware(handler))
+	prefix := strings.TrimSuffix(b.basePath+path, "/")
+	b.register(method, path, http.StripPrefix(prefix, http.FileServer(root)))
 }
 
 // HandleFunc registers the handler function for the given pattern to the Group's mux.
 // The handler is wrapped with the Group's middlewares.
 func (b *Bundle) HandleFunc(pattern string, handler http.HandlerFunc) {
-	b.register(pattern, handler)
+	method, path := splitPattern(pattern)
+	if path == "/" || b.basePath+path == "/" {
+		path = "/{$}" // handle the root request without becoming a catch-all
+	}
+	b.registerFunc(method, path, handler)
 }
 
 // Handler returns the handler and the pattern that matches the request.
@@ -234,34 +200,6 @@ func (b *Bundle) NotFoundHandler(handler http.HandlerFunc) {
 	b.notFound = handler
 }
 
-// matches non-space characters, spaces, then anything, i.e. "GET /path/to/resource"
-var reGo122 = regexp.MustCompile(`^(\S+)\s+(.+)$`)
-
-func (b *Bundle) register(pattern string, handler http.HandlerFunc) {
-	b.lockRoot() // lock root on first route registration
-	matches := reGo122.FindStringSubmatch(pattern)
-	var path, method string
-	if len(matches) > 2 { // path in the form "GET /path/to/resource"
-		method = matches[1]
-		path = matches[2]
-		pattern = method + " " + b.basePath + path
-	} else { // path is just "/path/to/resource"
-		path = pattern
-		pattern = b.basePath + pattern
-		// method is not set intentionally here, the request pattern had no method part
-	}
-	// if the pattern is the root path on / change it to /{$}
-	// this keeps handling the root request without becoming a catch-all
-	if pattern == "/" || path == "/" {
-		if method != "" { // preserve the method part if it was set
-			pattern = method + " " + b.basePath + "/{$}"
-		} else {
-			pattern = b.basePath + "/{$}" // no method part, just the path
-		}
-	}
-	b.mux.HandleFunc(pattern, b.wrapMiddleware(handler).ServeHTTP)
-}
-
 // Route allows for configuring the Group inside the configureFn function.
 // When called on the root bundle, it automatically creates a new group to avoid
 // accidentally modifying the root bundle's middleware stack.
@@ -284,67 +222,74 @@ func (b *Bundle) Route(configureFn func(*Bundle)) {
 // On a bundle without a base path it handles the exact root "/" only, not every path.
 // Method parameter can be empty to register for all HTTP methods.
 func (b *Bundle) HandleRoot(method string, handler http.Handler) {
-	b.lockRoot() // lock root on first route registration
-
-	// for empty base path, use "/{$}" to match the exact root without becoming a catch-all
-	pattern := b.basePath
-	if pattern == "" {
-		pattern = "/{$}"
-	}
-
-	// add method if specified
-	if method != "" {
-		pattern = method + " " + pattern
-	}
-
-	b.mux.Handle(pattern, b.wrapMiddleware(handler))
+	b.register(method, b.rootPath(), handler)
 }
 
 // HandleRootFunc is like HandleRoot but takes a handler function.
 func (b *Bundle) HandleRootFunc(method string, handler http.HandlerFunc) {
-	b.lockRoot() // lock root on first route registration
+	b.registerFunc(method, b.rootPath(), handler)
+}
 
-	// for empty base path, use "/{$}" to match the exact root without becoming a catch-all
-	pattern := b.basePath
-	if pattern == "" {
-		pattern = "/{$}"
+// rootPath is the path of the group's root for route: nothing beside the base path, or, without a base path,
+// the exact root, which is no catch-all
+func (b *Bundle) rootPath() string {
+	if b.basePath == "" {
+		return "/{$}"
 	}
+	return ""
+}
 
-	// add method if specified
+// matches non-space characters, spaces, then anything, i.e. "GET /path/to/resource"
+var reGo122 = regexp.MustCompile(`^(\S+)\s+(.+)$`)
+
+// splitPattern separates the optional method of a pattern from the path, i.e. "GET /path/to/resource"
+func splitPattern(pattern string) (method, path string) {
+	if matches := reGo122.FindStringSubmatch(pattern); matches != nil {
+		return matches[1], matches[2]
+	}
+	return "", pattern
+}
+
+// register adds the handler for the path under the base path, wrapped with the bundle's middlewares
+func (b *Bundle) register(method, path string, handler http.Handler) {
+	b.mux.Handle(b.route(method, path), b.wrapMiddleware(handler))
+}
+
+// registerFunc is register for a function, a nil one fails the request and not the registration
+func (b *Bundle) registerFunc(method, path string, handler http.HandlerFunc) {
+	b.mux.HandleFunc(b.route(method, path), b.wrapMiddleware(handler).ServeHTTP)
+}
+
+// route makes the pattern the mux takes for the path under the base path, an empty method stands for all methods.
+// From the first one on, no middleware can be added to the bundle.
+func (b *Bundle) route(method, path string) string {
+	b.routesLocked = true
+	pattern := b.basePath + path
 	if method != "" {
 		pattern = method + " " + pattern
 	}
-
-	b.mux.HandleFunc(pattern, b.wrapMiddleware(handler).ServeHTTP)
+	return pattern
 }
 
-// wrapMiddleware applies the registered middlewares to a handler.
+// wrapMiddleware applies the bundle's middlewares to a handler. The ones of the root bundle
+// are not applied here, ServeHTTP applies them to every request.
 func (b *Bundle) wrapMiddleware(handler http.Handler) http.Handler {
-	// root bundle: don't apply middlewares here, they're applied globally in ServeHTTP
 	if b.root == nil {
 		return handler
 	}
-
-	// child bundle: apply only middlewares added after mounting (exclude inherited root middlewares)
-	start := min(b.rootCount, len(b.middlewares)) // safety: ensure start doesn't exceed bounds
-
-	for i := len(b.middlewares) - 1; i >= start; i-- {
-		handler = b.middlewares[i](handler)
+	for _, mw := range slices.Backward(b.middlewares) {
+		handler = mw(handler)
 	}
 	return handler
 }
 
+// clone makes a bundle derived from b, with its own copy of b's middlewares. The root's middlewares
+// are left out, see wrapMiddleware.
 func (b *Bundle) clone() *Bundle {
-	middlewares := make([]func(http.Handler) http.Handler, len(b.middlewares))
-	copy(middlewares, b.middlewares)
-	// preserve root pointer and rootCount
-	nb := &Bundle{mux: b.mux, basePath: b.basePath, middlewares: middlewares, root: b.root, rootCount: b.rootCount}
-	if nb.root == nil {
-		// b is the root, so all b's middlewares are root middlewares
-		nb.root = b
-		nb.rootCount = len(b.middlewares)
+	if b.root == nil {
+		return &Bundle{mux: b.mux, basePath: b.basePath, root: b}
 	}
-	return nb
+	return &Bundle{mux: b.mux, basePath: b.basePath, root: b.root, middlewares: slices.Clone(b.middlewares)}
 }
 
 // Wrap directly wraps the handler with the provided middleware(s).
@@ -363,9 +308,6 @@ func (b *Bundle) wrapGlobal() http.Handler {
 	}
 	return handler
 }
-
-// lockRoot marks this bundle as having registered routes.
-func (b *Bundle) lockRoot() { b.routesLocked = true }
 
 // statusRecorder is a minimal ResponseWriter that only records the status code.
 // Used to probe what status the mux would return without actually writing a response.
