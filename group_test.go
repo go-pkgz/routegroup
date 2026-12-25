@@ -693,3 +693,96 @@ func TestWrapMiddlewareOrder(t *testing.T) {
 		t.Errorf("order = %v, want %v", order, expected)
 	}
 }
+
+func TestNilHandlerDoesNotStopRegistration(t *testing.T) {
+	router := routegroup.New(http.NewServeMux())
+	router.HandleFunc("GET /hook", nil)
+	router.HandleRootFunc("GET", nil)
+	group := router.Mount("/api").With(testMiddleware)
+	group.HandleFunc("GET /hook", nil)
+	group.HandleRoot("GET", nil)
+	group.Handle("/files/", nil)
+	group.HandleFunc("GET /test", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/test", http.NoBody))
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusAccepted)
+	}
+}
+
+func TestSiblingGroupsKeepOwnMiddlewares(t *testing.T) {
+	mark := func(name string) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Add("X-Order", name)
+				next.ServeHTTP(w, r)
+			})
+		}
+	}
+	router := routegroup.New(http.NewServeMux())
+	parent := router.Group()
+	for _, name := range []string{"p1", "p2", "p3"} { // one by one, so the slice has room for one more
+		parent.Use(mark(name))
+	}
+	first, second := parent.With(mark("first")), parent.With(mark("second"))
+	first.HandleFunc("/first", func(http.ResponseWriter, *http.Request) {})
+	second.HandleFunc("/second", func(http.ResponseWriter, *http.Request) {})
+
+	for _, name := range []string{"first", "second"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+name, http.NoBody))
+		if got, want := strings.Join(rec.Header()["X-Order"], " "), "p1 p2 p3 "+name; got != want {
+			t.Errorf("/%s: middlewares = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// the group's own path is "/" here, and an empty pattern must not become a catch-all
+func TestEmptyPatternOnSlashMount(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	for name, register := range map[string]func(*routegroup.Bundle){
+		"Handle":     func(b *routegroup.Bundle) { b.Handle("", handler) },
+		"HandleFunc": func(b *routegroup.Bundle) { b.HandleFunc("", handler) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := routegroup.New(http.NewServeMux())
+			register(router.Mount("/"))
+			for _, path := range []string{"/", "/any/other"} {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, http.NoBody))
+				if rec.Code != http.StatusNotFound {
+					t.Errorf("%s: got %d, want %d", path, rec.Code, http.StatusNotFound)
+				}
+			}
+		})
+	}
+}
+
+// middlewares can see the type of the handler they wrap, so it stays the same for every kind of handler
+func TestHandleWrapsInHandlerFunc(t *testing.T) {
+	var got http.Handler
+	group := routegroup.New(http.NewServeMux()).Group()
+	group.Use(func(next http.Handler) http.Handler {
+		got = next
+		return next
+	})
+	group.Handle("/x", http.NewServeMux())
+	if _, ok := got.(http.HandlerFunc); !ok {
+		t.Errorf("got %T, want http.HandlerFunc", got)
+	}
+}
+
+// a handler registered as a function comes back from the mux as one, whatever the middleware returned
+func TestHandlerOfFuncIsHandlerFunc(t *testing.T) {
+	group := routegroup.New(http.NewServeMux()).Mount("/api")
+	group.Use(func(next http.Handler) http.Handler { return struct{ http.Handler }{next} })
+	group.HandleFunc("/x", func(http.ResponseWriter, *http.Request) {})
+	group.HandleRootFunc(http.MethodGet, func(http.ResponseWriter, *http.Request) {})
+	for _, path := range []string{"/api/x", "/api"} {
+		h, _ := group.Handler(httptest.NewRequest(http.MethodGet, path, http.NoBody))
+		if _, ok := h.(http.HandlerFunc); !ok {
+			t.Errorf("%s: got %T, want http.HandlerFunc", path, h)
+		}
+	}
+}
