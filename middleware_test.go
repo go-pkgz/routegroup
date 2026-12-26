@@ -785,6 +785,7 @@ func TestMiddlewareModifiesRequest(t *testing.T) {
 	})
 }
 
+// regression: root middlewares ran twice and saw an empty r.Pattern, issue #24
 func TestRequestPatternAndMiddlewareCallCount(t *testing.T) {
 	tests := []struct {
 		name, base, pattern, path string
