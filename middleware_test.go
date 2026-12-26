@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"sync"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -12,151 +12,67 @@ import (
 )
 
 func TestMiddlewareCanAccessPathValues(t *testing.T) {
-	// test path value accessibility in middlewares
-	// EXPECTED: root/global middlewares can't see PathValue (runs before routing)
-	// EXPECTED: mounted group middlewares CAN see PathValue (applied at registration)
 	tests := []struct {
-		name         string
-		setupFunc    func() *routegroup.Bundle
-		requestPath  string
-		expectedID   string
-		expectedUser string
+		name        string
+		mounts      []string
+		pattern     string
+		requestPath string
+		wantHeaders map[string]string
 	}{
 		{
-			name: "root middleware cannot access path params (expected)",
-			setupFunc: func() *routegroup.Bundle {
-				rtr := routegroup.New(http.NewServeMux())
-
-				// root middleware runs BEFORE mux.ServeHTTP sets path values
-				rtr.Use(func(next http.Handler) http.Handler {
-					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						// PathValue is empty here - this is EXPECTED
-						id := r.PathValue("id")
-						w.Header().Set("X-Root-Middleware-ID", id) // will be empty
-
-						// but Pattern IS available (our fix from #24)
-						w.Header().Set("X-Root-Pattern", r.Pattern)
-						next.ServeHTTP(w, r)
-					})
-				})
-
-				rtr.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
-					// handler CAN access path values
-					w.Header().Set("X-Handler-ID", r.PathValue("id"))
-					w.WriteHeader(http.StatusOK)
-				})
-
-				return rtr
-			},
+			name:        "root middleware before routing",
+			pattern:     "GET /users/{id}",
 			requestPath: "/users/123",
-			expectedID:  "", // empty in root middleware is EXPECTED
+			wantHeaders: map[string]string{
+				"X-Middleware-Pattern": "GET /users/{id}",
+				"X-Middleware-ID":      "",
+				"X-Handler-ID":         "123",
+			},
 		},
 		{
-			name: "mounted group with path params",
-			setupFunc: func() *routegroup.Bundle {
-				rtr := routegroup.New(http.NewServeMux())
-
-				api := rtr.Mount("/api")
-				api.Use(func(next http.Handler) http.Handler {
-					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						// path values should be accessible in mounted group middleware
-						id := r.PathValue("id")
-						user := r.PathValue("user")
-						if id != "" {
-							w.Header().Set("X-Middleware-ID", id)
-						}
-						if user != "" {
-							w.Header().Set("X-Middleware-User", user)
-						}
-						next.ServeHTTP(w, r)
-					})
-				})
-
-				api.HandleFunc("GET /users/{user}/posts/{id}", func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				})
-
-				return rtr
-			},
-			requestPath:  "/api/users/john/posts/456",
-			expectedID:   "456",
-			expectedUser: "john",
+			name:        "mounted group with path params",
+			mounts:      []string{"/api"},
+			pattern:     "GET /users/{user}/posts/{id}",
+			requestPath: "/api/users/john/posts/456",
+			wantHeaders: map[string]string{"X-Middleware-ID": "456", "X-Middleware-User": "john", "X-Handler-ID": "456"},
 		},
 		{
-			name: "nested mounted groups with params",
-			setupFunc: func() *routegroup.Bundle {
-				rtr := routegroup.New(http.NewServeMux())
-
-				v1 := rtr.Mount("/v1")
-				users := v1.Mount("/users")
-
-				users.Use(func(next http.Handler) http.Handler {
-					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						id := r.PathValue("id")
-						action := r.PathValue("action")
-						if id != "" {
-							w.Header().Set("X-Middleware-ID", id)
-						}
-						if action != "" {
-							w.Header().Set("X-Middleware-Action", action)
-						}
-						next.ServeHTTP(w, r)
-					})
-				})
-
-				users.HandleFunc("GET /{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				})
-
-				return rtr
-			},
+			name:        "nested mounted groups with params",
+			mounts:      []string{"/v1", "/users"},
+			pattern:     "GET /{id}/{action}",
 			requestPath: "/v1/users/789/edit",
-			expectedID:  "789",
+			wantHeaders: map[string]string{"X-Middleware-ID": "789", "X-Middleware-Action": "edit", "X-Handler-ID": "789"},
 		},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			bundle := tt.setupFunc()
-
-			req, err := http.NewRequest(http.MethodGet, tt.requestPath, http.NoBody)
-			if err != nil {
-				t.Fatal(err)
+			router := routegroup.New(http.NewServeMux())
+			group := router
+			for _, mount := range tt.mounts {
+				group = group.Mount(mount)
 			}
+			group.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Add("X-Middleware-Pattern", r.Pattern)
+					w.Header().Add("X-Middleware-ID", r.PathValue("id"))
+					w.Header().Add("X-Middleware-User", r.PathValue("user"))
+					w.Header().Add("X-Middleware-Action", r.PathValue("action"))
+					next.ServeHTTP(w, r)
+				})
+			})
+			group.HandleFunc(tt.pattern, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Add("X-Handler-ID", r.PathValue("id"))
+				w.WriteHeader(http.StatusOK)
+			})
 
 			rec := httptest.NewRecorder()
-			bundle.ServeHTTP(rec, req)
-
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.requestPath, http.NoBody))
 			if rec.Code != http.StatusOK {
-				t.Errorf("expected status 200, got %d", rec.Code)
+				t.Errorf("status = %d, want 200", rec.Code)
 			}
-
-			// verify path value accessibility based on middleware type
-			if tt.name == "root middleware cannot access path params (expected)" {
-				// verify root middleware can't see path values
-				if got := rec.Header().Get("X-Root-Middleware-ID"); got != "" {
-					t.Errorf("root middleware should not see path values, got %q", got)
-				}
-				// but handler can
-				if got := rec.Header().Get("X-Handler-ID"); got != "123" {
-					t.Errorf("handler should see path value, got %q", got)
-				}
-				// and Pattern is available (from our fix)
-				if got := rec.Header().Get("X-Root-Pattern"); got != "GET /users/{id}" {
-					t.Errorf("root middleware should see pattern, got %q", got)
-				}
-			} else {
-				// mounted group middlewares CAN see path values
-				if tt.expectedID != "" {
-					if got := rec.Header().Get("X-Middleware-ID"); got != tt.expectedID {
-						t.Errorf("middleware ID = %q, want %q", got, tt.expectedID)
-					}
-				}
-
-				if tt.expectedUser != "" {
-					if got := rec.Header().Get("X-Middleware-User"); got != tt.expectedUser {
-						t.Errorf("middleware User = %q, want %q", got, tt.expectedUser)
-					}
+			for header, want := range tt.wantHeaders {
+				if got := rec.Header().Values(header); len(got) != 1 || got[0] != want {
+					t.Errorf("%s = %q, want %q", header, got, want)
 				}
 			}
 		})
@@ -347,170 +263,54 @@ func TestMiddlewareAbortChain(t *testing.T) {
 }
 
 func TestWithMethodMiddlewareCounting(t *testing.T) {
-	// test that each middleware added with With() runs once per request
-	// this is critical to prevent issues like #24
-
-	t.Run("With() creates new bundle with correct middleware count", func(t *testing.T) {
-		callCounts := make(map[string]int)
-
-		rtr := routegroup.New(http.NewServeMux())
-
-		// root middleware
-		rtr.Use(func(next http.Handler) http.Handler {
+	mark := func(name string) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["root"]++
-				w.Header().Set("X-MW-Order", "root")
+				w.Header().Add("X-MW-Order", name)
 				next.ServeHTTP(w, r)
 			})
+		}
+	}
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("X-MW-Order", "handler")
+		w.WriteHeader(http.StatusOK)
+	}
+
+	router := routegroup.New(http.NewServeMux())
+	router.Use(mark("root"))
+	router.With(mark("early")).HandleFunc("GET /early", handler) // no routes on the root yet
+	router.HandleFunc("GET /plain", handler)
+	router.With(mark("with")).HandleFunc("GET /test", handler)
+	router.With(mark("first"), mark("second"), mark("third")).HandleFunc("GET /several", handler)
+	router.With(mark("with1")).With(mark("with2")).HandleFunc("GET /nested", handler)
+
+	api := router.Mount("/api")
+	api.Use(mark("api"))
+	api.With(mark("api-early")).HandleFunc("GET /early", handler)
+	api.HandleFunc("GET /plain", handler)
+	api.With(mark("api-with")).HandleFunc("GET /data", handler)
+
+	for _, tt := range []struct {
+		path string
+		want []string
+	}{
+		{"/early", []string{"root", "early", "handler"}},
+		{"/plain", []string{"root", "handler"}},
+		{"/test", []string{"root", "with", "handler"}},
+		{"/several", []string{"root", "first", "second", "third", "handler"}},
+		{"/nested", []string{"root", "with1", "with2", "handler"}},
+		{"/api/early", []string{"root", "api", "api-early", "handler"}},
+		{"/api/plain", []string{"root", "api", "handler"}},
+		{"/api/data", []string{"root", "api", "api-with", "handler"}},
+	} {
+		t.Run("GET "+tt.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, http.NoBody))
+			if got := rec.Header().Values("X-MW-Order"); !slices.Equal(got, tt.want) {
+				t.Errorf("calls = %q, want %q", got, tt.want)
+			}
 		})
-
-		// create new bundle with additional middleware using With()
-		withBundle := rtr.With(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["with"]++
-				existing := w.Header().Get("X-MW-Order")
-				w.Header().Set("X-MW-Order", existing+",with")
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		// register route on the With bundle
-		withBundle.HandleFunc("GET /test", func(w http.ResponseWriter, r *http.Request) {
-			callCounts["handler"]++
-			w.WriteHeader(http.StatusOK)
-		})
-
-		req, _ := http.NewRequest(http.MethodGet, "/test", http.NoBody)
-		rec := httptest.NewRecorder()
-
-		rtr.ServeHTTP(rec, req)
-
-		// verify each middleware called exactly once
-		if callCounts["root"] != 1 {
-			t.Errorf("root middleware called %d times, expected 1", callCounts["root"])
-		}
-		if callCounts["with"] != 1 {
-			t.Errorf("with middleware called %d times, expected 1", callCounts["with"])
-		}
-		if callCounts["handler"] != 1 {
-			t.Errorf("handler called %d times, expected 1", callCounts["handler"])
-		}
-
-		// verify order
-		if order := rec.Header().Get("X-MW-Order"); order != "root,with" {
-			t.Errorf("middleware order = %q, expected 'root,with'", order)
-		}
-	})
-
-	t.Run("multiple With() calls maintain proper count", func(t *testing.T) {
-		callCounts := make(map[string]int)
-
-		rtr := routegroup.New(http.NewServeMux())
-
-		rtr.Use(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["root"]++
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		// first With()
-		bundle1 := rtr.With(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["with1"]++
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		// second With() on top of first
-		bundle2 := bundle1.With(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["with2"]++
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		bundle2.HandleFunc("GET /nested", func(w http.ResponseWriter, r *http.Request) {
-			callCounts["handler"]++
-			w.WriteHeader(http.StatusOK)
-		})
-
-		req, _ := http.NewRequest(http.MethodGet, "/nested", http.NoBody)
-		rec := httptest.NewRecorder()
-
-		rtr.ServeHTTP(rec, req)
-
-		// all middlewares should be called exactly once
-		if callCounts["root"] != 1 {
-			t.Errorf("root middleware called %d times, expected 1", callCounts["root"])
-		}
-		if callCounts["with1"] != 1 {
-			t.Errorf("with1 middleware called %d times, expected 1", callCounts["with1"])
-		}
-		if callCounts["with2"] != 1 {
-			t.Errorf("with2 middleware called %d times, expected 1", callCounts["with2"])
-		}
-		if callCounts["handler"] != 1 {
-			t.Errorf("handler called %d times, expected 1", callCounts["handler"])
-		}
-	})
-
-	t.Run("With() on mounted group maintains correct count", func(t *testing.T) {
-		callCounts := make(map[string]int)
-
-		rtr := routegroup.New(http.NewServeMux())
-
-		// root middleware
-		rtr.Use(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["root"]++
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		// mount a group
-		api := rtr.Mount("/api")
-
-		// add middleware to mounted group
-		api.Use(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["api"]++
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		// use With() on mounted group
-		apiWith := api.With(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				callCounts["api-with"]++
-				next.ServeHTTP(w, r)
-			})
-		})
-
-		apiWith.HandleFunc("GET /data", func(w http.ResponseWriter, r *http.Request) {
-			callCounts["handler"]++
-			w.WriteHeader(http.StatusOK)
-		})
-
-		req, _ := http.NewRequest(http.MethodGet, "/api/data", http.NoBody)
-		rec := httptest.NewRecorder()
-
-		rtr.ServeHTTP(rec, req)
-
-		// verify no double execution
-		if callCounts["root"] != 1 {
-			t.Errorf("root middleware called %d times, expected 1", callCounts["root"])
-		}
-		if callCounts["api"] != 1 {
-			t.Errorf("api middleware called %d times, expected 1", callCounts["api"])
-		}
-		if callCounts["api-with"] != 1 {
-			t.Errorf("api-with middleware called %d times, expected 1", callCounts["api-with"])
-		}
-		if callCounts["handler"] != 1 {
-			t.Errorf("handler called %d times, expected 1", callCounts["handler"])
-		}
-	})
+	}
 }
 
 func TestResponseWriterInterception(t *testing.T) {
@@ -986,205 +786,76 @@ func TestMiddlewareModifiesRequest(t *testing.T) {
 }
 
 func TestRequestPatternAndMiddlewareCallCount(t *testing.T) {
-	// regression test for issue #24 - verify that:
-	// 1. middlewares are not executed twice
-	// 2. Request.Pattern is available in global middlewares
-
-	var callCount map[string]int
-	var mu sync.Mutex
-
-	patternLogger := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			callCount[r.URL.Path]++
-			patternBefore := r.Pattern
-			mu.Unlock()
-
-			next.ServeHTTP(w, r)
-
-			mu.Lock()
-			patternAfter := r.Pattern
-			mu.Unlock()
-
-			// verify pattern is set before calling next handler
-			if patternBefore == "" {
-				t.Errorf("pattern should be set before ServeHTTP, got empty for path %s", r.URL.Path)
+	tests := []struct {
+		name, base, pattern, path string
+		twoMiddlewares            bool
+		wantPatterns              []string
+		wantBody                  string
+	}{
+		{
+			name: "root group with path params", pattern: "GET /a/{id}", path: "/a/123",
+			wantPatterns: []string{"m1:GET /a/{id}"}, wantBody: "id: 123",
+		},
+		{
+			name: "mounted group with path params", base: "/b", pattern: "GET /{id}", path: "/b/456",
+			wantPatterns: []string{"m1:GET /b/{id}"}, wantBody: "id: 456",
+		},
+		{
+			name: "multiple middlewares see pattern", pattern: "GET /test/{id}", path: "/test/789", twoMiddlewares: true,
+			wantPatterns: []string{"m1:GET /test/{id}", "m2:GET /test/{id}"}, wantBody: "id: 789",
+		},
+		{
+			name: "route without path params", pattern: "GET /static", path: "/static",
+			wantPatterns: []string{"m1:GET /static"}, wantBody: "static",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var patterns []string
+			observe := func(name string) func(http.Handler) http.Handler {
+				return func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						before := r.Pattern
+						patterns = append(patterns, name+":"+before)
+						if r.URL.Path != tt.path {
+							t.Errorf("%s: path = %q, want %q", name, r.URL.Path, tt.path)
+						}
+						next.ServeHTTP(w, r)
+						if r.Pattern != before {
+							t.Errorf("%s: pattern changed from %q to %q", name, before, r.Pattern)
+						}
+					})
+				}
 			}
-			// verify pattern remains consistent
-			if patternBefore != patternAfter {
-				t.Errorf("pattern changed from %q to %q for path %s", patternBefore, patternAfter, r.URL.Path)
+
+			router := routegroup.New(http.NewServeMux())
+			if tt.twoMiddlewares {
+				router.Use(observe("m1"), observe("m2"))
+			} else {
+				router.Use(observe("m1"))
+			}
+			group := router
+			if tt.base != "" {
+				group = router.Mount(tt.base)
+			}
+			group.HandleFunc(tt.pattern, func(w http.ResponseWriter, r *http.Request) {
+				body := "static"
+				if id := r.PathValue("id"); id != "" {
+					body = "id: " + id
+				}
+				_, _ = w.Write([]byte(body))
+			})
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, http.NoBody))
+			if !slices.Equal(patterns, tt.wantPatterns) {
+				t.Errorf("patterns = %q, want %q", patterns, tt.wantPatterns)
+			}
+			if rec.Code != http.StatusOK || rec.Body.String() != tt.wantBody {
+				t.Errorf("got %d %q, want 200 %q", rec.Code, rec.Body.String(), tt.wantBody)
 			}
 		})
 	}
-
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		id := r.PathValue("id")
-		if id != "" {
-			_, _ = w.Write([]byte("id: " + id))
-		}
-	}
-
-	t.Run("root group with path params", func(t *testing.T) {
-		callCount = make(map[string]int)
-		rtr := routegroup.New(http.NewServeMux())
-		rtr.Use(patternLogger)
-		rtr.HandleFunc("GET /a/{id}", handler)
-
-		recorder := httptest.NewRecorder()
-		request, err := http.NewRequest(http.MethodGet, "/a/123", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		rtr.ServeHTTP(recorder, request)
-
-		if recorder.Code != http.StatusOK {
-			t.Errorf("expected status 200, got %d", recorder.Code)
-		}
-		if body := recorder.Body.String(); body != "id: 123" {
-			t.Errorf("expected 'id: 123', got %q", body)
-		}
-
-		// verify middleware was called exactly once
-		if count := callCount["/a/123"]; count != 1 {
-			t.Errorf("middleware should be called exactly once, but was called %d times", count)
-		}
-	})
-
-	t.Run("mounted group with path params", func(t *testing.T) {
-		callCount = make(map[string]int)
-		rtr := routegroup.New(http.NewServeMux())
-		rtr.Use(patternLogger)
-
-		bGroup := rtr.Mount("/b")
-		bGroup.HandleFunc("GET /{id}", handler)
-
-		recorder := httptest.NewRecorder()
-		request, err := http.NewRequest(http.MethodGet, "/b/456", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		rtr.ServeHTTP(recorder, request)
-
-		if recorder.Code != http.StatusOK {
-			t.Errorf("expected status 200, got %d", recorder.Code)
-		}
-		if body := recorder.Body.String(); body != "id: 456" {
-			t.Errorf("expected 'id: 456', got %q", body)
-		}
-
-		// verify middleware was called exactly once
-		if count := callCount["/b/456"]; count != 1 {
-			t.Errorf("middleware should be called exactly once for mounted path, but was called %d times", count)
-		}
-	})
-
-	t.Run("multiple middlewares see pattern", func(t *testing.T) {
-		callCount = make(map[string]int)
-		var patterns []string
-		var mu2 sync.Mutex
-
-		middleware1 := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				callCount["m1"]++
-				mu.Unlock()
-
-				mu2.Lock()
-				patterns = append(patterns, "m1:"+r.Pattern)
-				mu2.Unlock()
-
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		middleware2 := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				callCount["m2"]++
-				mu.Unlock()
-
-				mu2.Lock()
-				patterns = append(patterns, "m2:"+r.Pattern)
-				mu2.Unlock()
-
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		rtr := routegroup.New(http.NewServeMux())
-		rtr.Use(middleware1, middleware2)
-		rtr.HandleFunc("GET /test/{id}", handler)
-
-		recorder := httptest.NewRecorder()
-		request, err := http.NewRequest(http.MethodGet, "/test/789", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		rtr.ServeHTTP(recorder, request)
-
-		// verify each middleware called once
-		if count := callCount["m1"]; count != 1 {
-			t.Errorf("middleware1 should be called once, got %d", count)
-		}
-		if count := callCount["m2"]; count != 1 {
-			t.Errorf("middleware2 should be called once, got %d", count)
-		}
-
-		// verify both middlewares saw the pattern
-		if len(patterns) != 2 {
-			t.Errorf("expected 2 pattern records, got %d", len(patterns))
-		}
-		if len(patterns) == 2 {
-			if patterns[0] != "m1:GET /test/{id}" {
-				t.Errorf("middleware1 pattern = %q, want %q", patterns[0], "m1:GET /test/{id}")
-			}
-			if patterns[1] != "m2:GET /test/{id}" {
-				t.Errorf("middleware2 pattern = %q, want %q", patterns[1], "m2:GET /test/{id}")
-			}
-		}
-	})
-
-	t.Run("route without path params", func(t *testing.T) {
-		callCount = make(map[string]int)
-		var seenPattern string
-
-		checkPattern := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				callCount[r.URL.Path]++
-				seenPattern = r.Pattern
-				mu.Unlock()
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		rtr := routegroup.New(http.NewServeMux())
-		rtr.Use(checkPattern)
-		rtr.HandleFunc("GET /static", func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("static"))
-		})
-
-		recorder := httptest.NewRecorder()
-		request, err := http.NewRequest(http.MethodGet, "/static", http.NoBody)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		rtr.ServeHTTP(recorder, request)
-
-		if count := callCount["/static"]; count != 1 {
-			t.Errorf("middleware should be called once for static route, got %d", count)
-		}
-
-		if seenPattern != "GET /static" {
-			t.Errorf("pattern = %q, want %q", seenPattern, "GET /static")
-		}
-	})
 }
 
 // TestMiddlewareStateSharedByRequests verifies that a middleware is built once, on the root bundle as on a group,

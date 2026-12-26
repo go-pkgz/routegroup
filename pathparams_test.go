@@ -117,80 +117,37 @@ func TestPathParametersWithMount(t *testing.T) {
 // TestRemainderWildcards tests the {path...} remainder wildcard feature
 func TestRemainderWildcards(t *testing.T) {
 	tests := []struct {
-		name           string
-		pattern        string
-		requestPath    string
-		expectedParam  string
-		expectedStatus int
+		name, base, pattern, param string
+		requestPath, want          string
 	}{
 		{
-			name:           "single segment remainder",
-			pattern:        "GET /files/{path...}",
-			requestPath:    "/files/document.txt",
-			expectedParam:  "document.txt",
-			expectedStatus: http.StatusOK,
+			name: "single segment remainder", pattern: "GET /files/{path...}", param: "path",
+			requestPath: "/files/document.txt", want: "document.txt",
 		},
 		{
-			name:           "multiple segments remainder",
-			pattern:        "GET /files/{path...}",
-			requestPath:    "/files/docs/2024/report.pdf",
-			expectedParam:  "docs/2024/report.pdf",
-			expectedStatus: http.StatusOK,
+			name: "multiple segments remainder", pattern: "GET /files/{path...}", param: "path",
+			requestPath: "/files/docs/2024/report.pdf", want: "docs/2024/report.pdf",
 		},
 		{
-			name:           "remainder with mount",
-			pattern:        "GET /static/{filepath...}",
-			requestPath:    "/api/static/css/style.css",
-			expectedParam:  "css/style.css",
-			expectedStatus: http.StatusOK,
+			name: "remainder with mount", base: "/api", pattern: "GET /static/{filepath...}", param: "filepath",
+			requestPath: "/api/static/css/style.css", want: "css/style.css",
 		},
 		{
-			name:           "empty remainder",
-			pattern:        "GET /files/{path...}",
-			requestPath:    "/files/",
-			expectedParam:  "",
-			expectedStatus: http.StatusOK,
+			name: "empty remainder", pattern: "GET /files/{path...}", param: "path",
+			requestPath: "/files/", want: "",
 		},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mux := http.NewServeMux()
+			bundle := routegroup.Mount(http.NewServeMux(), tt.base)
+			bundle.HandleFunc(tt.pattern, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("remainder:" + r.PathValue(tt.param)))
+			})
 
-			if tt.name == "remainder with mount" {
-				bundle := routegroup.Mount(mux, "/api")
-				bundle.HandleFunc(tt.pattern, func(w http.ResponseWriter, r *http.Request) {
-					filepathParam := r.PathValue("filepath")
-					_, _ = w.Write([]byte(filepathParam))
-				})
-
-				req := httptest.NewRequest("GET", tt.requestPath, http.NoBody)
-				rr := httptest.NewRecorder()
-				bundle.ServeHTTP(rr, req)
-
-				if rr.Code != tt.expectedStatus {
-					t.Errorf("expected status %d, got %d", tt.expectedStatus, rr.Code)
-				}
-				if rr.Body.String() != tt.expectedParam {
-					t.Errorf("expected %q, got %q", tt.expectedParam, rr.Body.String())
-				}
-			} else {
-				bundle := routegroup.New(mux)
-				bundle.HandleFunc(tt.pattern, func(w http.ResponseWriter, r *http.Request) {
-					path := r.PathValue("path")
-					_, _ = w.Write([]byte(path))
-				})
-
-				req := httptest.NewRequest("GET", tt.requestPath, http.NoBody)
-				rr := httptest.NewRecorder()
-				bundle.ServeHTTP(rr, req)
-
-				if rr.Code != tt.expectedStatus {
-					t.Errorf("expected status %d, got %d", tt.expectedStatus, rr.Code)
-				}
-				if rr.Body.String() != tt.expectedParam {
-					t.Errorf("expected %q, got %q", tt.expectedParam, rr.Body.String())
-				}
+			rr := httptest.NewRecorder()
+			bundle.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tt.requestPath, http.NoBody))
+			if want := "remainder:" + tt.want; rr.Code != http.StatusOK || rr.Body.String() != want {
+				t.Errorf("got %d %q, want 200 %q", rr.Code, rr.Body.String(), want)
 			}
 		})
 	}

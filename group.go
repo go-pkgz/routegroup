@@ -136,7 +136,9 @@ func (b *Bundle) Use(middleware func(http.Handler) http.Handler, more ...func(ht
 	}
 	b.middlewares = append(b.middlewares, middleware)
 	b.middlewares = append(b.middlewares, more...)
-	b.chain = sync.OnceValue(b.wrapGlobal)
+	if b.root == nil {
+		b.chain = sync.OnceValue(b.wrapGlobal)
+	}
 }
 
 // With adds new middleware(s) to the Group and returns a new Group with the updated middleware stack.
@@ -145,8 +147,7 @@ func (b *Bundle) Use(middleware func(http.Handler) http.Handler, more ...func(ht
 // This allows for creating chain of middleware without affecting the original Group.
 func (b *Bundle) With(middleware func(http.Handler) http.Handler, more ...func(http.Handler) http.Handler) *Bundle {
 	g := b.clone()
-	g.middlewares = append(g.middlewares, middleware)
-	g.middlewares = append(g.middlewares, more...)
+	g.Use(middleware, more...)
 	return g
 }
 
